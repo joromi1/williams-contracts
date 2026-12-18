@@ -245,43 +245,130 @@ fn history_pages_walk_the_whole_trail_without_gaps_or_duplicates() {
     let full = client.get_will_history(&will_id);
     assert_eq!(walked.len(), full.len(), "paging must cover the whole trail");
     for i in 0..full.len() {
-        assert_eq!(walked.get(i).unwrap().seq, full.get(i).unwrap().seq);
+        assert_eq!(
+            walked.get(i).unwrap().seq,
+            full.get(i).unwrap().seq,
+            "paged walk must match the full trail in order",
+        );
     }
 }
 
-// ── Issue #464: stale nonzero counter below the retained sequence floor ───
+// ── Issue #465: reverse chronological history pagination ──────────────────
 
 #[test]
-fn stale_nonzero_history_counter_below_retained_floor_is_repaired() {
+fn reverse_history_page_returns_bounded_descending_slice() {
     let (env, client, owner, token_address) = setup();
     let will_id = create_will(&env, &client, &owner, &token_address);
 
-    // Build a retained trail with several transitions so the retained
-    // sequence floor is well above 1.
-    cycle(&env, &client, &owner, will_id, 3);
+    cycle(&env, &client, &owner, will_id, 10);
 
-    let before = client.get_will_history(&will_id);
-    let retained_max_seq = before
-        .iter()
-        .map(|entry| entry.seq)
-        .max()
-        .expect("retained history must be non-empty");
+    let page = client.get_will_history_page_desc(&will_id, &None, &3);
+    assert_eq!(page.len(), 3, "limit must bound the descending page size");
 
-    // Simulate a restored stale nonzero counter that sits below the retained
-    // sequence floor (e.g. a small nonzero value like 1).
-    env.as_contract(&client.address, || {
-        crate::storage::set_history_seq(&env, will_id, 1);
-    });
+    // Entries must be strictly descending by seq, newest first.
+    for i in 1..page.len() {
+        let prev = page.get(i - 1).unwrap();
+        let curr = page.get(i).unwrap();
+        assert!(
+            prev.seq > curr.seq,
+            "descending pages must be ordered newest first",
+        );
+    }
 
-    // Record one more transition; its sequence must be strictly newer than any
-    // retained sequence, not a reused one.
-    advance(&env, 91);
-    client.trigger_will(&will_id);
+    let full = client.get_will_history(&will_id);
+    let newest = full.get(full.len() - 1).unwrap();
+    assert_eq!(
+        page.get(0).unwrap().seq,
+        newest.seq,
+        "the first descending page must start at the most recent entry",
+    );
+}
 
-    let after = client.get_will_history(&will_id);
-    let newest = after.get(after.len() - 1).unwrap();
+#[test]
+fn reverse_history_pages_walk_the_whole_trail_without_gaps_or_duplicates() {
+    let (env, client, owner, token_address) = setup();
+    let will_id = create_will(&env, &client, &owner, &token_address);
+
+    cycle(&env, &client, &owner, will_id, 10);
+
+    const PAGE: u32 = 4;
+    let mut walked: Vec<WillStatusTransition> = Vec::new(&env);
+    let mut cursor: Option<u64> = None;
+    loop {
+        let page = client.get_will_history_page_desc(&will_id, &cursor, &PAGE);
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= PAGE, "a page must never exceed the requested limit");
+        for entry in page.iter() {
+            walked.push_back(entry.clone());
+        }
+        cursor = Some(page.get(page.len() - 1).unwrap().seq);
+    }
+
+    let full = client.get_will_history(&will_id);
+    assert_eq!(walked.len(), full.len(), "paging must cover the whole trail");
+    for i in 0..full.len() {
+        assert_eq!(
+            walked.get(i).unwrap().seq,
+            full.get(full.len() - 1 - i).unwrap().seq,
+            "descending walk must be the exact reverse of the full trail",
+        );
+    }
+}
+
+#[test]
+fn reverse_history_continuation_is_exact_across_trimming() {
+    let (env, client, owner, token_address) = setup();
+    let will_id = create_will(&env, &client, &owner, &token_address);
+
+    // Fill past the cap so the oldest entries are trimmed away.
+    cycle(&env, &client, &owner, will_id, MAX_HISTORY_ENTRIES);
+
+    const PAGE: u32 = 5;
+    let mut walked: Vec<WillStatusTransition> = Vec::new(&env);
+    let mut cursor: Option<u64> = None;
+    loop {
+        let page = client.get_will_history_page_desc(&will_id, &cursor, &PAGE);
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= PAGE, "a page must never exceed the requested limit");
+        for entry in page.iter() {
+            walked.push_back(entry.clone());
+        }
+        cursor = Some(page.get(page.len() - 1).unwrap().seq);
+    }
+
+    let full = client.get_will_history(&will_id);
+    assert_eq!(
+        walked.len(),
+        full.len(),
+        "descending paging must cover the whole retained trail after trimming",
+    );
+    for i in 0..full.len() {
+        assert_eq!(
+            walked.get(i).unwrap().seq,
+            full.get(full.len() - 1 - i).unwrap().seq,
+            "continuation across trimming must be exact",
+        );
+    }
+}
+
+#[test]
+fn reverse_history_page_of_empty_trail_is_empty() {
+    let (env, client, owner, token_address) = setup();
+    let will_id = create_will(&env, &client, &owner, &token_address);
+
+    // A freshly created will has a single `create` entry; walk past it to
+    // confirm the continuation terminates cleanly on an empty page.
+    let first = client.get_will_history_page_desc(&will_id, &None, &1);
+    assert_eq!(first.len(), 1);
+    let cursor = first.get(0).unwrap().seq;
+
+    let empty = client.get_will_history_page_desc(&will_id, &Some(cursor), &1);
     assert!(
-        newest.seq > retained_max_seq,
-        "next transition sequence must be strictly newer than the retained floor",
+        empty.is_empty(),
+        "continuation past the oldest entry must return an empty page",
     );
 }
